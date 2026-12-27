@@ -1,5 +1,6 @@
 package dev.kigawa.klestra
 
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.random.Random
@@ -11,10 +12,18 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class ConsensusEngineTest {
-    private class Cluster(ids: List<String> = listOf("a", "b", "c"), observers: Set<String> = emptySet()) {
+    private class Cluster(
+        ids: List<String> = listOf("a", "b", "c"),
+        observers: Set<String> = emptySet(),
+        initialStates: Map<String, PersistentState> = emptyMap(),
+    ) {
         val members = ids.map { QuorumMember(it, "memory://$it", it !in observers) }
         val nodes = members.associate { member ->
-            member.id to ConsensusEngine(config(member.id, members), Random(member.id.hashCode()))
+            member.id to ConsensusEngine(
+                config(member.id, members),
+                Random(member.id.hashCode()),
+                initialStates[member.id] ?: PersistentState(),
+            )
         }
         var isolated: Set<String> = emptySet()
 
@@ -187,6 +196,62 @@ class ConsensusEngineTest {
         val message: ConsensusMessage = ConsensusMessage.AppendEntries(1, 1, 0, 0,
             listOf(LogEntry(1, null), LogEntry(1, "hello")), 0)
         assertEquals(message, json.decodeFromString<ConsensusMessage>(json.encodeToString(message)))
+    }
+
+    @Test
+    fun persistentStateRoundTripsThroughJsonAndRestoresEngine() {
+        val cluster = Cluster()
+        cluster.elect("a")
+        cluster.propose("a", "saved")
+        val original = cluster.nodes.getValue("a")
+        val json = Json { encodeDefaults = true }
+        val encoded = json.encodeToString(original.persistentState())
+        val decoded = json.decodeFromString<PersistentState>(encoded)
+        assertEquals(original.persistentState(), decoded)
+        val revived = ConsensusEngine(config("a", cluster.members), Random(1), decoded)
+        assertEquals(original.currentTerm, revived.currentTerm)
+        assertEquals(original.votedFor, revived.votedFor)
+        assertEquals(original.log, revived.log)
+        assertEquals(original.commitIndex, revived.commitIndex)
+        assertEquals(original.committedCommands, revived.committedCommands)
+    }
+
+    @Test
+    fun clusterRestartsWithPersistedStatesAndKeepsCommittedEntries() {
+        val cluster = Cluster()
+        cluster.elect("a")
+        cluster.propose("a", "durable")
+        val saved = cluster.nodes.mapValues { it.value.persistentState() }
+        val oldTerm = saved.values.maxOf { it.currentTerm }
+        val restarted = Cluster(initialStates = saved)
+        restarted.nodes.values.forEach { assertEquals(oldTerm, it.currentTerm) }
+        restarted.elect("a")
+        assertEquals(oldTerm + 1, restarted.nodes.getValue("a").currentTerm)
+        restarted.nodes.values.forEach {
+            assertEquals(listOf("durable"), it.committedCommands)
+        }
+    }
+
+    @Test
+    fun invalidPersistentStatesAreRejected() {
+        assertFailsWith<IllegalArgumentException> {
+            PersistentState(currentTerm = 0, log = listOf(LogEntry(1, null)))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            PersistentState(currentTerm = 1, log = listOf(LogEntry(1, null)), commitIndex = 2)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            PersistentState(currentTerm = 1, log = listOf(LogEntry(2, "future")))
+        }
+        assertFailsWith<IllegalArgumentException> { PersistentState(currentTerm = -1) }
+        val members = listOf(
+            QuorumMember("a", "memory://a"),
+            QuorumMember("b", "memory://b"),
+            QuorumMember("c", "memory://c"),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            ConsensusEngine(config("a", members), Random(1), PersistentState(currentTerm = 1, votedFor = "unknown"))
+        }
     }
 
     @Test
