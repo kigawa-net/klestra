@@ -18,6 +18,12 @@ data:
           { "id": "klestra-0", "endpoint": "klestra-0.klestra-headless.klestra.svc.cluster.local:8080", "voting": true },
           { "id": "klestra-1", "endpoint": "klestra-1.klestra-headless.klestra.svc.cluster.local:8080", "voting": true },
           { "id": "klestra-2", "endpoint": "klestra-2.klestra-headless.klestra.svc.cluster.local:8080", "voting": true }
-        ]
+        ],
+        "electionPolicy": {
+          "type": "Automatic",
+          "minTimeoutMillis": 1500,
+          "maxTimeoutMillis": 3000,
+          "heartbeatIntervalMillis": 500
+        }
       }
     }

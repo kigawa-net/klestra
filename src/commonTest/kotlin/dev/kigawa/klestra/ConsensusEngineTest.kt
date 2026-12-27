@@ -233,6 +233,34 @@ class ConsensusEngineTest {
     }
 
     @Test
+    fun jsonConfigWithExplicitElectionPolicyParses() {
+        val json = """
+            {
+              "apiVersion": "klestra.kigawa.dev/v1alpha1",
+              "kind": "KlestraConfig",
+              "metadata": { "name": "klestra", "namespace": "klestra" },
+              "spec": {
+                "nodeId": "klestra-0",
+                "members": [
+                  { "id": "klestra-0", "endpoint": "memory://klestra-0", "voting": true }
+                ],
+                "electionPolicy": {
+                  "type": "Automatic",
+                  "minTimeoutMillis": 1500,
+                  "maxTimeoutMillis": 3000,
+                  "heartbeatIntervalMillis": 500
+                }
+              }
+            }
+        """.trimIndent()
+        val config = Json { ignoreUnknownKeys = true }.decodeFromString<KlestraConfig>(json)
+        val policy = assertIs<ElectionPolicy.Automatic>(config.spec.electionPolicy)
+        assertEquals(1500L, policy.minTimeoutMillis)
+        assertEquals(3000L, policy.maxTimeoutMillis)
+        assertEquals(500L, policy.heartbeatIntervalMillis)
+    }
+
+    @Test
     fun invalidPersistentStatesAreRejected() {
         assertFailsWith<IllegalArgumentException> {
             PersistentState(currentTerm = 0, log = listOf(LogEntry(1, null)))
