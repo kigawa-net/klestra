@@ -116,7 +116,7 @@ check(engine.committedCommands == listOf("put greeting=hello"))
 ## 実装範囲
 
 - `ConsensusEngine` 単体はメモリ内のみです。永続化は `persistentState()` でスナップショットを取得し、`initialState` に渡して復元します（任期、投票、ログ、commitIndex）。
-  `K8sMain` は `KLESTRA_DATA_DIR/raft-state.json` に保存し、再起動時に復元します（temp ファイルに書いてから atomic rename。fsync はしません。プロセス再起動には耐えますが、電源断で最後の更新が失われる可能性があります）。
+  `K8sMain` は `KLESTRA_DATA_DIR/raft-state.json` に保存し、再起動時に復元します。書き込みは専用スレッドで非同期に行い（最新スナップショットのみを temp ファイルに書いて atomic rename）、ディスクが遅くても選挙のティックは止まりません。fsync はしません（プロセス再起動には耐えますが、電源断で最後の更新が失われる可能性があります）。
 - メンバー構成は固定です。動的な参加・離脱、スナップショット、ログ圧縮は未実装です。
 - 通信、認証、再送のスケジューリング、状態機械への適用は利用側が担当します。
   RPC は信頼されたメンバーから届く前提で、エンジンはスレッドセーフではありません。
