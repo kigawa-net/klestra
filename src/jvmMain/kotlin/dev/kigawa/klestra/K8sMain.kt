@@ -5,7 +5,6 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -34,14 +33,15 @@ private fun loadPersistentState(file: File): PersistentState {
     }
 }
 
-/** Write to a temp file, fsync, then atomically rename so a crash never leaves a partial state. */
+/**
+ * Write to a temp file, then atomically rename so a crash never leaves a partial state.
+ * We intentionally do not fsync here: this cluster's RBD fsync takes seconds and would block the
+ * Raft tick loop far beyond the election timeout. Safe against process restarts; a power loss may
+ * lose the last update.
+ */
 private fun savePersistentState(file: File, state: PersistentState) {
-    val bytes = json.encodeToString(state).encodeToByteArray()
     val tmp = File(file.parentFile, "${file.name}.tmp")
-    FileOutputStream(tmp).use { out ->
-        out.write(bytes)
-        out.fd.sync()
-    }
+    tmp.writeText(json.encodeToString(state))
     Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
 }
 
