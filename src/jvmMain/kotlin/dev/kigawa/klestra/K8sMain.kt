@@ -12,7 +12,9 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 
 private const val LISTEN_PORT = 8080
 private const val TICK_INTERVAL_MILLIS = 10L
@@ -137,14 +139,39 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
 
     // ConsensusEngine is single-threaded; every engine call uses synchronized(engine).
     var lastState: ElectionState? = null
-    var lastPersistedState: PersistentState = initialState
 
-    // Must run inside synchronized(engine) after every state-changing call, before RPC replies are sent.
+    // Disk I/O on this cluster can take seconds (RBD under recovery), so persistence runs on a
+    // dedicated thread and only the latest snapshot is written. The engine loop never waits for disk.
+    val persistLock = ReentrantLock()
+    val persistChanged = persistLock.newCondition()
+    var pendingPersistedState: PersistentState = initialState
+    var writtenPersistedState: PersistentState = initialState
+    thread(name = "klestra-persist", isDaemon = true) {
+        while (true) {
+            val toWrite = persistLock.withLock {
+                while (pendingPersistedState == writtenPersistedState) persistChanged.await()
+                pendingPersistedState
+            }
+            try {
+                savePersistentState(stateFile, toWrite)
+            } catch (e: Exception) {
+                log("persist failed: ${e.message}")
+                failure.offer(e)
+                return@thread
+            }
+            persistLock.withLock { writtenPersistedState = toWrite }
+        }
+    }
+
+    // Called inside synchronized(engine) after every state-changing call; hands the snapshot off.
     fun persistIfChanged() {
         val state = engine.persistentState()
-        if (state == lastPersistedState) return
-        savePersistentState(stateFile, state)
-        lastPersistedState = state
+        persistLock.withLock {
+            if (state != pendingPersistedState) {
+                pendingPersistedState = state
+                persistChanged.signalAll()
+            }
+        }
     }
 
     // Observe each engine operation before another thread can change the state.
@@ -176,7 +203,6 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
                     }
                 }
             } catch (e: Exception) {
-                // Never reply after a failed persist: the node restarts from the last saved state.
                 log("engine failure: ${e.message}; restarting")
                 failure.offer(e)
                 return@forEachLine
