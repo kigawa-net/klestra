@@ -5,9 +5,12 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -17,8 +20,30 @@ private const val TICK_INTERVAL_MILLIS = 10L
 private const val RETRY_DELAY_MILLIS = 1_000L
 private const val CONNECT_TIMEOUT_MILLIS = 1_000
 private const val OUTBOUND_QUEUE_CAPACITY = 1_024
+private const val STATE_FILE_NAME = "raft-state.json"
 
 private val json = Json { ignoreUnknownKeys = true }
+
+/** Missing file means a fresh node; an unreadable file must fail loudly instead of resetting state. */
+private fun loadPersistentState(file: File): PersistentState {
+    if (!file.exists()) return PersistentState()
+    return try {
+        json.decodeFromString<PersistentState>(file.readText())
+    } catch (e: Exception) {
+        error("cannot read Raft state from $file: ${e.message}")
+    }
+}
+
+/** Write to a temp file, fsync, then atomically rename so a crash never leaves a partial state. */
+private fun savePersistentState(file: File, state: PersistentState) {
+    val bytes = json.encodeToString(state).encodeToByteArray()
+    val tmp = File(file.parentFile, "${file.name}.tmp")
+    FileOutputStream(tmp).use { out ->
+        out.write(bytes)
+        out.fd.sync()
+    }
+    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+}
 
 /** One newline-delimited JSON line on the wire: sender node ID plus the Raft message. */
 @Serializable
@@ -99,9 +124,12 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
     val loaded = json.decodeFromString<KlestraConfig>(File(configPath).readText())
     val config = loaded.copy(spec = loaded.spec.copy(nodeId = nodeId))
     File(dataDir).mkdirs()
+    val stateFile = File(dataDir, STATE_FILE_NAME)
+    val initialState = loadPersistentState(stateFile)
     log("starting node $nodeId with ${config.spec.members.size} members, dataDir=$dataDir")
+    log("loaded raft state from $stateFile: term=${initialState.currentTerm} logSize=${initialState.log.size} commitIndex=${initialState.commitIndex}")
 
-    val engine = ConsensusEngine(config)
+    val engine = ConsensusEngine(config, initialState = initialState)
     val senders = config.spec.members.filter { it.id != nodeId }
         .associate { it.id to PeerSender(it.id, it.endpoint, nodeId) }
     val server = ServerSocket()
@@ -109,6 +137,15 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
 
     // ConsensusEngine is single-threaded; every engine call uses synchronized(engine).
     var lastState: ElectionState? = null
+    var lastPersistedState: PersistentState = initialState
+
+    // Must run inside synchronized(engine) after every state-changing call, before RPC replies are sent.
+    fun persistIfChanged() {
+        val state = engine.persistentState()
+        if (state == lastPersistedState) return
+        savePersistentState(stateFile, state)
+        lastPersistedState = state
+    }
 
     // Observe each engine operation before another thread can change the state.
     fun logStateChange() {
@@ -125,15 +162,26 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
     fun handleConnection(socket: Socket) = socket.use {
         socket.getInputStream().bufferedReader().forEachLine { line ->
             if (line.isBlank()) return@forEachLine
-            try {
-                val envelope = json.decodeFromString<Envelope>(line)
-                val out = synchronized(engine) {
-                    engine.receive(envelope.from, envelope.message).also { logStateChange() }
-                }
-                dispatch(out)
+            val envelope = try {
+                json.decodeFromString<Envelope>(line)
             } catch (e: Exception) {
                 log("dropping bad message: ${e.message}")
+                return@forEachLine
             }
+            val out = try {
+                synchronized(engine) {
+                    engine.receive(envelope.from, envelope.message).also {
+                        logStateChange()
+                        persistIfChanged()
+                    }
+                }
+            } catch (e: Exception) {
+                // Never reply after a failed persist: the node restarts from the last saved state.
+                log("engine failure: ${e.message}; restarting")
+                failure.offer(e)
+                return@forEachLine
+            }
+            dispatch(out)
         }
     }
 
@@ -167,7 +215,10 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
             val elapsed = (now - last) / 1_000_000
             last = now
             val out = synchronized(engine) {
-                engine.tick(elapsed).also { logStateChange() }
+                engine.tick(elapsed).also {
+                    logStateChange()
+                    persistIfChanged()
+                }
             }
             dispatch(out)
         }

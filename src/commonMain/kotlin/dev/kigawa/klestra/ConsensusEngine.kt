@@ -6,8 +6,16 @@ import kotlin.random.Random
  * In-memory, fixed-membership Raft core. Call tick/receive/propose from one event loop.
  * Returned messages must be delivered by the embedding application; no I/O runs here.
  * Index 0 is the empty-log sentinel, so public log indexes are one-based.
+ *
+ * The durable engine state is exposed through [persistentState] and can be restored by passing
+ * the last saved snapshot as [initialState]. The embedding application must persist the snapshot
+ * before dispatching RPC replies and reload it on restart.
  */
-class ConsensusEngine(config: KlestraConfig, private val random: Random = Random.Default) {
+class ConsensusEngine(
+    config: KlestraConfig,
+    private val random: Random = Random.Default,
+    initialState: PersistentState = PersistentState(),
+) {
     val nodeId: String = config.spec.nodeId
     private val members = config.spec.members.associateBy { it.id }
     private val voters = members.values.filter { it.voting }.map { it.id }.toSet()
@@ -15,20 +23,31 @@ class ConsensusEngine(config: KlestraConfig, private val random: Random = Random
     private val policy = config.spec.electionPolicy as ElectionPolicy.Automatic
     val quorumSize: Int = voters.size / 2 + 1
 
+    init {
+        require(initialState.votedFor == null || initialState.votedFor in members) {
+            "votedFor is not a member"
+        }
+    }
+
     var mode: AgentMode = if (nodeId in voters) AgentMode.FOLLOWER else AgentMode.OBSERVER
         private set
-    var currentTerm: Long = 0
+    var currentTerm: Long = initialState.currentTerm
         private set
-    var votedFor: String? = null
+    var votedFor: String? = initialState.votedFor
         private set
     var leaderId: String? = null
         private set
-    var commitIndex: Int = 0
+    var commitIndex: Int = initialState.commitIndex
         private set
 
-    private val entries = mutableListOf<LogEntry>()
+    private val entries = initialState.log.toMutableList()
     val log: List<LogEntry> get() = entries.toList()
     val committedCommands: List<String> get() = entries.take(commitIndex).mapNotNull { it.command }
+
+    /** Snapshot of the durable Raft state; persist it before dispatching RPC replies. */
+    fun persistentState(): PersistentState =
+        PersistentState(currentTerm, votedFor, entries.toList(), commitIndex)
+
     private var electionRemaining = policy.nextTimeoutMillis(random)
     private var heartbeatRemaining = policy.heartbeatIntervalMillis
     private val votes = mutableSetOf<String>()
