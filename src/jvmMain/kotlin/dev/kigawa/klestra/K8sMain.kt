@@ -5,25 +5,34 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
+import jdk.net.ExtendedSocketOptions
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 
 private const val LISTEN_PORT = 8080
 private const val TICK_INTERVAL_MILLIS = 10L
 private const val RETRY_DELAY_MILLIS = 1_000L
+private const val RECONNECT_DELAY_MILLIS = 100L
 private const val CONNECT_TIMEOUT_MILLIS = 1_000
 private const val OUTBOUND_QUEUE_CAPACITY = 1_024
+private const val POLL_MILLIS = 250L
+// Idle keepalive probing (Linux tcp_keepalive_*): notice a peer that vanished without a FIN.
+private const val KEEP_IDLE_SECONDS = 5
+private const val KEEP_INTERVAL_SECONDS = 2
+private const val KEEP_COUNT = 3
 private const val STATE_FILE_NAME = "raft-state.json"
 
-private val json = Json { ignoreUnknownKeys = true }
+internal val json = Json { ignoreUnknownKeys = true }
 
 /** Missing file means a fresh node; an unreadable file must fail loudly instead of resetting state. */
 private fun loadPersistentState(file: File): PersistentState {
@@ -49,7 +58,7 @@ private fun savePersistentState(file: File, state: PersistentState) {
 
 /** One newline-delimited JSON line on the wire: sender node ID plus the Raft message. */
 @Serializable
-private data class Envelope(val from: String, val message: ConsensusMessage)
+internal data class Envelope(val from: String, val message: ConsensusMessage)
 
 private data class ElectionState(val mode: AgentMode, val term: Long, val leaderId: String?)
 
@@ -63,14 +72,38 @@ private fun parseEndpoint(endpoint: String): Pair<String, Int> {
     return value.substring(0, index) to value.substring(index + 1).toInt()
 }
 
-/** Owns one outbound connection to a peer; reconnects forever, dropping messages while down. */
-private class PeerSender(private val peerId: String, endpoint: String, private val nodeId: String) {
+/** Best effort: platforms without these options keep the operating system defaults. */
+private fun Socket.useFastKeepAlive() {
+    keepAlive = true
+    runCatching { setOption(ExtendedSocketOptions.TCP_KEEPIDLE, KEEP_IDLE_SECONDS) }
+    runCatching { setOption(ExtendedSocketOptions.TCP_KEEPINTERVAL, KEEP_INTERVAL_SECONDS) }
+    runCatching { setOption(ExtendedSocketOptions.TCP_KEEPCOUNT, KEEP_COUNT) }
+}
+
+/**
+ * Owns one outbound connection to a peer; reconnects forever, dropping messages while down.
+ *
+ * The peer never writes back, so a dead connection is invisible to a thread that only writes:
+ * after a pod replacement the old address may vanish without ever answering, and the kernel
+ * retransmits for about fifteen minutes. A watchdog therefore reads the socket to see the peer's
+ * end go away, and [reconnectUnlessConnectedTo] retires a connection that no longer reaches the
+ * address the peer writes from.
+ */
+internal class PeerSender(private val peerId: String, endpoint: String, private val nodeId: String) {
     private val host: String
     private val port: Int
     private val queue = LinkedBlockingQueue<String>(OUTBOUND_QUEUE_CAPACITY)
 
     @Volatile
     private var running = true
+
+    /** The live connection; null while connecting. */
+    @Volatile
+    private var connection: Socket? = null
+
+    /** Why the live connection was closed on this side; such an end reconnects without the retry delay. */
+    @Volatile
+    private var ended: String? = null
 
     init {
         val parsed = parseEndpoint(endpoint)
@@ -85,38 +118,78 @@ private class PeerSender(private val peerId: String, endpoint: String, private v
         queue.offer(json.encodeToString(Envelope(nodeId, message)))
     }
 
+    /** Reconnects unless the live connection reaches [remote], the address the peer writes from now. */
+    fun reconnectUnlessConnectedTo(remote: InetAddress) {
+        val socket = connection ?: return
+        if (socket.inetAddress != remote) retire(socket, "peer moved to $remote")
+    }
+
     fun stop() {
         running = false
         worker.interrupt()
     }
 
+    /** Closes the live connection [socket] unless a newer one already replaced it. */
+    private fun retire(socket: Socket, reason: String) {
+        if (connection !== socket) return
+        if (ended == null) ended = reason
+        runCatching { socket.close() }
+    }
+
     private fun loop() {
         while (running) {
-            try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MILLIS)
-                    log("peer $peerId ($host:$port) connected")
-                    socket.tcpNoDelay = true
-                    queue.clear() // stale RPCs from the outage are useless
-                    val writer = socket.getOutputStream().bufferedWriter()
-                    while (running) {
-                        val line = queue.poll(1, TimeUnit.SECONDS) ?: continue
-                        writer.write(line)
-                        writer.write("\n")
-                        writer.flush()
-                    }
-                }
+            val failure = try {
+                serve()
+                return // stopped on purpose
             } catch (e: InterruptedException) {
                 return
             } catch (e: Exception) {
-                if (!running) return
-                log("peer $peerId ($host:$port) unavailable: ${e.message}; retrying")
+                e.message ?: e.toString()
+            }
+            val detected = ended
+            if (!running) return
+            queue.clear() // stale RPCs from the outage are useless; the next heartbeat or vote is fresh
+            log("peer $peerId ($host:$port) unavailable: ${detected ?: failure}; " +
+                (if (detected != null) "reconnecting" else "retrying"))
+            try {
+                Thread.sleep(if (detected != null) RECONNECT_DELAY_MILLIS else RETRY_DELAY_MILLIS)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
+    }
+
+    /** Serves one connection until it ends or the sender is stopped. */
+    private fun serve() {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MILLIS)
+            socket.tcpNoDelay = true
+            socket.useFastKeepAlive()
+            log("peer $peerId ($host:$port) connected")
+            ended = null
+            connection = socket
+            thread(isDaemon = true, name = "klestra-watch-$peerId") {
                 try {
-                    Thread.sleep(RETRY_DELAY_MILLIS)
-                } catch (_: InterruptedException) {
-                    return
+                    while (socket.getInputStream().read() != -1) { // nothing but the end is expected
+                    }
+                    retire(socket, "connection closed by peer")
+                } catch (e: Exception) {
+                    retire(socket, "connection lost: ${e.message}")
                 }
             }
+            val writer = socket.getOutputStream().bufferedWriter()
+            try {
+                while (running && ended == null) {
+                    val line = queue.poll(POLL_MILLIS, TimeUnit.MILLISECONDS) ?: continue
+                    writer.write(line)
+                    writer.write("\n")
+                    writer.flush()
+                }
+            } finally {
+                connection = null
+            }
+            // A blocked write fails by itself; an idle connection is ended by the watchdog or a retirement.
+            ended?.let { throw SocketException(it) }
         }
     }
 }
@@ -196,6 +269,7 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
     }
 
     fun handleConnection(socket: Socket) = socket.use {
+        socket.useFastKeepAlive()
         socket.getInputStream().bufferedReader().forEachLine { line ->
             if (line.isBlank()) return@forEachLine
             val envelope = try {
@@ -204,6 +278,8 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
                 log("dropping bad message: ${e.message}")
                 return@forEachLine
             }
+            // The peer may have been replaced since our outbound connection to it was opened.
+            senders[envelope.from]?.reconnectUnlessConnectedTo(socket.inetAddress)
             val out = try {
                 synchronized(engine) {
                     engine.receive(envelope.from, envelope.message).also {
