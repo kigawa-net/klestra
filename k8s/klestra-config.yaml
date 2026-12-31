@@ -27,8 +27,8 @@ data:
         },
         "logCompaction": {
           "type": "Automatic",
-          "thresholdEntries": 256,
-          "keepEntries": 32
+          "thresholdEntries": 128,
+          "keepEntries": 16
         }
       }
     }
