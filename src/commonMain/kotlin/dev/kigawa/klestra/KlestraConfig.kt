@@ -41,6 +41,7 @@ data class KlestraSpec(
     val nodeId: String,
     val members: List<QuorumMember>,
     val electionPolicy: ElectionPolicy = ElectionPolicy.Automatic(),
+    val logCompaction: LogCompaction = LogCompaction.Automatic(),
 ) {
     init {
         require(nodeId.isNotBlank())

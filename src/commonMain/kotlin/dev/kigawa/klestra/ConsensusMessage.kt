@@ -42,6 +42,17 @@ sealed class ConsensusMessage {
         val success: Boolean,
         val matchIndex: Int,
     ) : ConsensusMessage()
+
+    /** Replaces the receiver's log prefix with the sender's snapshot; a successful reply is an AppendResponse. */
+    @Serializable
+    @SerialName("InstallSnapshot")
+    data class InstallSnapshot(
+        override val term: Long,
+        val requestId: Long,
+        val lastIncludedIndex: Int,
+        val lastIncludedTerm: Long,
+        val commands: List<String>,
+    ) : ConsensusMessage()
 }
 
 data class OutboundMessage(val to: String, val message: ConsensusMessage)

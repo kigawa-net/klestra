@@ -28,12 +28,18 @@ src/commonMain/kotlin/dev/kigawa/klestra/
   KlestraConfig.kt       CRD 形式の設定・メンバー定義
   AgentMode.kt           4 つの動作モード
   ElectionPolicy.kt      Automatic 選挙ポリシー
+  LogCompaction.kt       ログ圧縮（スナップショット）ポリシー
   ConsensusMessage.kt    JSON 化可能な Raft RPC とログ
-  ConsensusEngine.kt     選挙・ハートビート・複製・コミット
+  PersistentState.kt     永続化する状態（任期・投票・ログ・コミット位置・スナップショット）
+  ConsensusEngine.kt     選挙・ハートビート・複製・コミット・ログ圧縮
 src/jvmMain/kotlin/dev/kigawa/klestra/
+  K8sMain.kt             Kubernetes 向けエントリポイント（状態をディスクに保存）
   Main.kt                3 ノードの実行例
 src/commonTest/kotlin/dev/kigawa/klestra/
-  ConsensusEngineTest.kt 選挙、分断、ログ修復、設定などのテスト
+  ConsensusEngineTest.kt 選挙、分断、ログ修復、設定、永続化のテスト
+  LogCompactionTest.kt   ログ圧縮とスナップショットによる修復のテスト
+  RaftSafetyTest.kt     ランダム化した障害注入による安全性のテスト
+  TestCluster.kt         テスト用のメモリ内トランスポート
 ```
 
 ## 設定データ
@@ -59,6 +65,11 @@ src/commonTest/kotlin/dev/kigawa/klestra/
       "minTimeoutMillis": 300,
       "maxTimeoutMillis": 600,
       "heartbeatIntervalMillis": 100
+    },
+    "logCompaction": {
+      "type": "Automatic",
+      "thresholdEntries": 1024,
+      "keepEntries": 128
     }
   }
 }
@@ -68,6 +79,9 @@ src/commonTest/kotlin/dev/kigawa/klestra/
 `spec.nodeId` を自分の ID に変更します。ID の重複、ローカルノードの欠落、投票者が 0 の構成、
 無効なタイムアウトは生成・デコード時に拒否します。`endpoint` はホスト側の通信実装用で、
 エンジンは接続を開始しません。
+
+`logCompaction` は既定で `Automatic` です。ログが `thresholdEntries` 件を超えると、コミット済みの前方部分を
+スナップショットに畳み込み、末尾 `keepEntries` 件だけをログに残します。`{"type": "Disabled"}` で無効化できます。
 
 ## 4 モードと自動選挙
 
@@ -109,19 +123,38 @@ check(engine.committedCommands == listOf("put greeting=hello"))
 `propose` はローカルログへの追加を行います。戻った時点で複数ノードへのコミットを保証しません。
 投票者の過半数への複製を確認すると `commitIndex` が進みます。
 アプリケーションは `log` と `commitIndex` を読み、未適用のコミット済みエントリーを順番に適用します。
-インデックスは 1 始まりで、0 は空ログを示します。各リーダー任期の開始時には
+インデックスは 1 始まりで、0 は空ログを示します。ログが圧縮されると `log` はスナップショットより後の
+エントリーだけになり、`log[k]` の絶対インデックスは `snapshotIndex + k + 1` です。各リーダー任期の開始時には
 `command=null` の no-op を追加し、過去の任期のログも安全にコミットできるようにします。
 `committedCommands` は no-op を除いたコマンド一覧のスナップショットです。
 
+## ログ圧縮とスナップショット
+
+コミット済みのログは前方から順にスナップショットへ畳み込まれ、ログには末尾の数件だけが残ります。
+このエンジンのスナップショットは「コミット済みコマンドの列」そのものなので、`committedCommands` は
+圧縮の前後で変わりません。`compactLog(keepEntries)` で任意のタイミングでも圧縮できます。
+
+圧縮で失われたエントリーを必要とするピア（遅れていたノードや、状態を失ってやり直したノード）には、
+リーダーは AppendEntries の代わりに `InstallSnapshot` を送ります。受け側は自分のコミット位置より先の
+スナップショットだけを適用し、対応する `AppendResponse` で応答します。
+
 ## 実装範囲
 
-- `ConsensusEngine` 単体はメモリ内のみです。永続化は `persistentState()` でスナップショットを取得し、`initialState` に渡して復元します（任期、投票、ログ、commitIndex）。
-  `K8sMain` は `KLESTRA_DATA_DIR/raft-state.json` に保存し、再起動時に復元します。書き込みは専用スレッドで非同期に行い（最新スナップショットのみを temp ファイルに書いて atomic rename）、ディスクが遅くても選挙のティックは止まりません。fsync はしません（プロセス再起動には耐えますが、電源断で最後の更新が失われる可能性があります）。
-- メンバー構成は固定です。動的な参加・離脱、スナップショット、ログ圧縮は未実装です。
+- `ConsensusEngine` 単体はメモリ内のみです。永続化は `persistentState()` で保存用の状態を取得し、`initialState` に渡して復元します（任期、投票、ログ、commitIndex、ログ圧縮のスナップショット）。
+  `K8sMain` は `KLESTRA_DATA_DIR/raft-state.json` に保存し、再起動時に復元します。書き込みは専用スレッドで非同期に行い（最新スナップショットのみを temp ファイルに書いて atomic rename）、ディスクが遅くても選挙のティックは止まりません。fsync はしません。
+- 保存は応答の送信より後なので、クラッシュ時には応答済みのエントリーや投票が失われることがあります。Raft は「保存してから応答」を
+  前提にしているため、3 ノードでは失ったノードともう 1 台で新しいリーダーが選ばれると、かつてコミットされたエントリが上書きされ得ます。
+  現在のハートビート（no-op）用途では問題になりませんが、失ってはいけないデータには保存完了を待つ構成が必要です。
+- メンバー構成は固定です。動的な参加・離脱は未実装です。
+- スナップショットはコミット済みコマンドの列だけで、利用側の状態機械のデータは含みません。
+  圧縮が一度でも起きた後は、スナップショットを解釈できない旧バージョンへ戻せません。
 - 通信、認証、再送のスケジューリング、状態機械への適用は利用側が担当します。
   RPC は信頼されたメンバーから届く前提で、エンジンはスレッドセーフではありません。
 - 分断された旧リーダーは新しい任期を知るまでリーダー状態に留まりますが、過半数なしでは新しいログをコミットできません。
 - 線形化可能な読み取りや、クライアント要求の重複排除は提供しません。
 
 テストでは自動選挙、単一投票者、重複投票、選挙再試行、ログ鮮度、ハートビート、
-古い任期・遅延応答、ネットワーク分断後の再選出とログ修復、Observer、JSON 往復を検証します。
+古い任期・遅延応答、ネットワーク分断後の再選出とログ修復、Observer、JSON 往復、
+状態の保存と復元、ログ圧縮とスナップショットによる修復を検証します。`RaftSafetyTest` は分断、メッセージの喪失と
+重複、再起動、強制圧縮をランダムに注入し、「1 つの任期にリーダーは 1 台」「コミット済みコマンド列は不変」を毎ステップ確認し、
+最後に全ノードがコミット済みの列へ追いつくことを確かめます。

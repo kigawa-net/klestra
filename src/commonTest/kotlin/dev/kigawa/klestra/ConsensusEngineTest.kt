@@ -12,43 +12,9 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class ConsensusEngineTest {
-    private class Cluster(
-        ids: List<String> = listOf("a", "b", "c"),
-        observers: Set<String> = emptySet(),
-        initialStates: Map<String, PersistentState> = emptyMap(),
-    ) {
-        val members = ids.map { QuorumMember(it, "memory://$it", it !in observers) }
-        val nodes = members.associate { member ->
-            member.id to ConsensusEngine(
-                config(member.id, members),
-                Random(member.id.hashCode()),
-                initialStates[member.id] ?: PersistentState(),
-            )
-        }
-        var isolated: Set<String> = emptySet()
-
-        fun deliver(from: String, messages: List<OutboundMessage>) {
-            val queue = ArrayDeque<Pair<String, OutboundMessage>>()
-            messages.forEach { queue.addLast(from to it) }
-            var count = 0
-            while (queue.isNotEmpty()) {
-                check(++count < 10_000) { "Transport did not settle" }
-                val (sender, outbound) = queue.removeFirst()
-                if ((sender in isolated) != (outbound.to in isolated)) continue
-                nodes.getValue(outbound.to).receive(sender, outbound.message).forEach {
-                    queue.addLast(outbound.to to it)
-                }
-            }
-        }
-
-        fun elect(id: String) = deliver(id, nodes.getValue(id).tick(300))
-        fun propose(id: String, value: String) = deliver(id, nodes.getValue(id).propose(value))
-        fun heartbeat(id: String) = deliver(id, nodes.getValue(id).tick(100))
-    }
-
     @Test
     fun automaticElectionReplicatesAndCommits() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         assertTrue(cluster.nodes.getValue("a").tick(299).isEmpty())
         cluster.deliver("a", cluster.nodes.getValue("a").tick(1))
         assertEquals(AgentMode.LEADER, cluster.nodes.getValue("a").mode)
@@ -62,7 +28,7 @@ class ConsensusEngineTest {
 
     @Test
     fun singleVoterCommitsWithoutNetwork() {
-        val cluster = Cluster(listOf("a"))
+        val cluster = TestCluster(listOf("a"))
         cluster.elect("a")
         cluster.propose("a", "local")
         assertEquals(listOf("local"), cluster.nodes.getValue("a").committedCommands)
@@ -70,7 +36,7 @@ class ConsensusEngineTest {
 
     @Test
     fun minorityCannotCommitAndNewLeaderRepairsDivergentLog() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         cluster.propose("a", "before")
         cluster.isolated = setOf("a")
@@ -90,7 +56,7 @@ class ConsensusEngineTest {
 
     @Test
     fun observersReplicateButNeverVoteOrStartElection() {
-        val cluster = Cluster(listOf("a", "b", "c", "d"), setOf("d"))
+        val cluster = TestCluster(listOf("a", "b", "c", "d"), setOf("d"))
         val observer = cluster.nodes.getValue("d")
         assertTrue(observer.tick(10_000).isEmpty())
         cluster.elect("a")
@@ -109,7 +75,7 @@ class ConsensusEngineTest {
 
     @Test
     fun duplicateVotesCannotCreateQuorumAndElectionRetries() {
-        val cluster = Cluster(listOf("a", "b", "c", "d", "e"))
+        val cluster = TestCluster(listOf("a", "b", "c", "d", "e"))
         val candidate = cluster.nodes.getValue("a")
         candidate.tick(300)
         val vote = ConsensusMessage.VoteResponse(1, true)
@@ -128,7 +94,7 @@ class ConsensusEngineTest {
 
     @Test
     fun votesAreLimitedToOneCandidatePerTermAndRequireFreshLog() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         cluster.propose("a", "saved")
         val follower = cluster.nodes.getValue("b")
@@ -143,7 +109,7 @@ class ConsensusEngineTest {
 
     @Test
     fun heartbeatsResetElectionAndOldLeadersAreRejected() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         repeat(10) {
             cluster.nodes.getValue("b").tick(200)
@@ -161,7 +127,7 @@ class ConsensusEngineTest {
 
     @Test
     fun delayedAppendFailureCannotRewindReplication() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         val leader = cluster.nodes.getValue("a")
         val old = assertIs<ConsensusMessage.AppendEntries>(leader.tick(100).first().message)
@@ -176,7 +142,7 @@ class ConsensusEngineTest {
 
     @Test
     fun newLeaderNoOpCommitsEntriesFromPreviousTerm() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         val leader = cluster.nodes.getValue("a")
         val outbound = leader.propose("survives").single { it.to == "b" }
@@ -200,7 +166,7 @@ class ConsensusEngineTest {
 
     @Test
     fun persistentStateRoundTripsThroughJsonAndRestoresEngine() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         cluster.propose("a", "saved")
         val original = cluster.nodes.getValue("a")
@@ -218,12 +184,12 @@ class ConsensusEngineTest {
 
     @Test
     fun clusterRestartsWithPersistedStatesAndKeepsCommittedEntries() {
-        val cluster = Cluster()
+        val cluster = TestCluster()
         cluster.elect("a")
         cluster.propose("a", "durable")
         val saved = cluster.nodes.mapValues { it.value.persistentState() }
         val oldTerm = saved.values.maxOf { it.currentTerm }
-        val restarted = Cluster(initialStates = saved)
+        val restarted = TestCluster(initialStates = saved)
         restarted.nodes.values.forEach { assertEquals(oldTerm, it.currentTerm) }
         restarted.elect("a")
         assertEquals(oldTerm + 1, restarted.nodes.getValue("a").currentTerm)

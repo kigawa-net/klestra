@@ -24,6 +24,11 @@ data:
           "minTimeoutMillis": 1500,
           "maxTimeoutMillis": 3000,
           "heartbeatIntervalMillis": 500
+        },
+        "logCompaction": {
+          "type": "Automatic",
+          "thresholdEntries": 256,
+          "keepEntries": 32
         }
       }
     }
