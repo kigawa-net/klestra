@@ -129,7 +129,8 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
     val stateFile = File(dataDir, STATE_FILE_NAME)
     val initialState = loadPersistentState(stateFile)
     log("starting node $nodeId with ${config.spec.members.size} members, dataDir=$dataDir")
-    log("loaded raft state from $stateFile: term=${initialState.currentTerm} logSize=${initialState.log.size} commitIndex=${initialState.commitIndex}")
+    log("loaded raft state from $stateFile: term=${initialState.currentTerm} logSize=${initialState.log.size} " +
+        "commitIndex=${initialState.commitIndex} snapshotIndex=${initialState.snapshotIndex}")
 
     val engine = ConsensusEngine(config, initialState = initialState)
     val senders = config.spec.members.filter { it.id != nodeId }
@@ -139,6 +140,7 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
 
     // ConsensusEngine is single-threaded; every engine call uses synchronized(engine).
     var lastState: ElectionState? = null
+    var lastSnapshotIndex = engine.snapshotIndex
 
     // Disk I/O on this cluster can take seconds (RBD under recovery), so persistence runs on a
     // dedicated thread and only the latest snapshot is written. The engine loop never waits for disk.
@@ -182,6 +184,13 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
         log("state mode=${state.mode} term=${state.term} leader=${state.leaderId}")
     }
 
+    fun logCompaction() {
+        if (engine.snapshotIndex == lastSnapshotIndex) return
+        lastSnapshotIndex = engine.snapshotIndex
+        log("compacted log: snapshotIndex=${engine.snapshotIndex} " +
+            "logSize=${engine.lastLogIndex - engine.snapshotIndex} commitIndex=${engine.commitIndex}")
+    }
+
     fun dispatch(messages: List<OutboundMessage>) {
         messages.forEach { senders[it.to]?.send(it.message) }
     }
@@ -199,6 +208,7 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
                 synchronized(engine) {
                     engine.receive(envelope.from, envelope.message).also {
                         logStateChange()
+                        logCompaction()
                         persistIfChanged()
                     }
                 }
@@ -243,6 +253,7 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
             val out = synchronized(engine) {
                 engine.tick(elapsed).also {
                     logStateChange()
+                    logCompaction()
                     persistIfChanged()
                 }
             }
