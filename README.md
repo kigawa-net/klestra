@@ -33,12 +33,14 @@ src/commonMain/kotlin/dev/kigawa/klestra/
   PersistentState.kt     永続化する状態（任期・投票・ログ・コミット位置・スナップショット）
   ConsensusEngine.kt     選挙・ハートビート・複製・コミット・ログ圧縮
 src/jvmMain/kotlin/dev/kigawa/klestra/
-  K8sMain.kt             Kubernetes 向けエントリポイント（状態をディスクに保存）
+  K8sMain.kt             Kubernetes 向けエントリポイント（状態をディスクに保存、ピアとの TCP 接続）
   Main.kt                3 ノードの実行例
 src/commonTest/kotlin/dev/kigawa/klestra/
   ConsensusEngineTest.kt 選挙、分断、ログ修復、設定、永続化のテスト
   LogCompactionTest.kt   ログ圧縮とスナップショットによる修復のテスト
   RaftSafetyTest.kt     ランダム化した障害注入による安全性のテスト
+src/jvmTest/kotlin/dev/kigawa/klestra/
+  PeerSenderTest.kt     ピア接続の切断検知と再接続のテスト
   TestCluster.kt         テスト用のメモリ内トランスポート
 ```
 
@@ -148,7 +150,9 @@ check(engine.committedCommands == listOf("put greeting=hello"))
 - メンバー構成は固定です。動的な参加・離脱は未実装です。
 - スナップショットはコミット済みコマンドの列だけで、利用側の状態機械のデータは含みません。
   圧縮が一度でも起きた後は、スナップショットを解釈できない旧バージョンへ戻せません。
-- 通信、認証、再送のスケジューリング、状態機械への適用は利用側が担当します。
+- 通信、認証、再送のスケジューリング、状態機械への適用は利用側が担当します。`K8sMain` のピア接続は単方向の TCP で、
+  相手の終了を読み取り専用の監視スレッドと keepalive で検知して再接続します。ピアが別アドレスに置き換わったときは、
+  相手からの着信アドレスと比較して古い接続を張り直します。
   RPC は信頼されたメンバーから届く前提で、エンジンはスレッドセーフではありません。
 - 分断された旧リーダーは新しい任期を知るまでリーダー状態に留まりますが、過半数なしでは新しいログをコミットできません。
 - 線形化可能な読み取りや、クライアント要求の重複排除は提供しません。
