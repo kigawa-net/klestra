@@ -232,7 +232,8 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
             socket.connect(address, CONNECT_TIMEOUT_MILLIS)
         } catch (e: IOException) {
             socket.close()
-            throw IOException("${address.address.hostAddress}: ${e.message}", e)
+            // hostString also covers an unresolved name, which happens while a pod is being replaced.
+            throw IOException("${address.address?.hostAddress ?: address.hostString}: ${e.message}", e)
         }
         return socket to address
     }
