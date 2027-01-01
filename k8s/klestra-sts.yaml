@@ -38,7 +38,8 @@ spec:
             - name: KLESTRA_DATA_DIR
               value: /var/lib/klestra
             - name: JAVA_TOOL_OPTIONS
-              value: "-XX:MaxRAMPercentage=75"
+              # A short DNS cache: the JVM default of 30s keeps resolving a replaced peer to its old pod IP.
+              value: "-XX:MaxRAMPercentage=75 -Dnetworkaddress.cache.ttl=5"
           readinessProbe:
             tcpSocket:
               port: raft

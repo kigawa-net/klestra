@@ -15,9 +15,9 @@ class PeerSenderTest {
     private val vote = ConsensusMessage.VoteResponse(1, true)
     private val line = json.encodeToString(Envelope("me", vote))
 
-    /** Stands in for a peer: accepts connections in turn and keeps the first line of each. */
-    private class Peer : AutoCloseable {
-        private val server = ServerSocket(0)
+    /** Stands in for a peer on [address]: accepts connections in turn and keeps the first line of each. */
+    private class Peer(address: String = "127.0.0.1", listenPort: Int = 0) : AutoCloseable {
+        private val server = ServerSocket(listenPort, 50, InetAddress.getByName(address))
         val port: Int get() = server.localPort
         private val connections = LinkedBlockingQueue<Socket>()
         private val lines = LinkedBlockingQueue<String>()
@@ -26,8 +26,7 @@ class PeerSenderTest {
                 val socket = runCatching { server.accept() }.getOrNull() ?: return@thread
                 connections.add(socket)
                 thread(isDaemon = true) {
-                    runCatching { socket.getInputStream().bufferedReader().use { it.readLine() } }
-                        .getOrNull()?.let(lines::add)
+                    runCatching { socket.getInputStream().bufferedReader().useLines { it.forEach(lines::add) } }
                 }
             }
         }
@@ -39,6 +38,13 @@ class PeerSenderTest {
         fun received(): String = lines.poll(5, TimeUnit.SECONDS) ?: error("nothing arrived")
 
         override fun close() = server.close()
+    }
+
+    /** The server accepts before the sender records its connection; one delivered message makes the connection live. */
+    private fun settle(sender: PeerSender, peer: Peer) {
+        peer.connection()
+        sender.send(vote)
+        assertEquals(line, peer.received())
     }
 
     @Test
@@ -61,12 +67,12 @@ class PeerSenderTest {
         Peer().use { peer ->
             val sender = PeerSender("peer", "127.0.0.1:${peer.port}", "me")
             try {
-                peer.connection()
+                settle(sender, peer)
                 sender.reconnectUnlessConnectedTo(InetAddress.getByName("127.0.0.1"))
                 assertNull(peer.connectionWithin(1_000)) // the peer still writes from the same address
 
-                sender.reconnectUnlessConnectedTo(InetAddress.getByName("127.0.0.2")) // the peer was replaced
-                peer.connection()
+                sender.reconnectUnlessConnectedTo(InetAddress.getByName("127.0.0.2")) // nothing listens there yet
+                peer.connection() // falls back to the name
                 sender.send(vote)
                 assertEquals(line, peer.received())
             } finally {
@@ -81,6 +87,44 @@ class PeerSenderTest {
             val sender = PeerSender("peer", "127.0.0.1:${peer.port}", "me")
             try {
                 peer.connection()
+                sender.send(vote)
+                assertEquals(line, peer.received())
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun reachesAReplacedPeerAtOnceInsteadOfWaitingForItsName() {
+        Peer().use { old ->
+            val sender = PeerSender("peer", "127.0.0.1:${old.port}", "me")
+            try {
+                settle(sender, old)
+                // The peer now runs behind another address while its name still resolves to the old one.
+                Peer("127.0.0.2", old.port).use { moved ->
+                    sender.reconnectUnlessConnectedTo(InetAddress.getByName("127.0.0.2"))
+                    moved.connection()
+                    sender.send(vote)
+                    assertEquals(line, moved.received())
+                }
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun fallsBackToTheNameWhenTheObservedAddressRefusesAndDoesNotChurn() {
+        Peer().use { peer ->
+            val sender = PeerSender("peer", "127.0.0.1:${peer.port}", "me")
+            try {
+                settle(sender, peer)
+                val nowhere = InetAddress.getByName("127.0.0.3") // nothing listens there
+                sender.reconnectUnlessConnectedTo(nowhere)
+                peer.connection() // the name still works
+                sender.reconnectUnlessConnectedTo(nowhere)
+                assertNull(peer.connectionWithin(500)) // an address that refused is not tried again
                 sender.send(vote)
                 assertEquals(line, peer.received())
             } finally {
