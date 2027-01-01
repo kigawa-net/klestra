@@ -115,6 +115,22 @@ class PeerSenderTest {
     }
 
     @Test
+    fun aimsAtTheObservedAddressWhileTheNameStillFails() {
+        Peer("127.0.0.2").use { moved ->
+            // The name points at an address nobody listens on, so no connection is ever live.
+            val sender = PeerSender("peer", "127.0.0.3:${moved.port}", "me")
+            try {
+                sender.reconnectUnlessConnectedTo(InetAddress.getByName("127.0.0.2"))
+                moved.connection()
+                sender.send(vote)
+                assertEquals(line, moved.received())
+            } finally {
+                sender.stop()
+            }
+        }
+    }
+
+    @Test
     fun fallsBackToTheNameWhenTheObservedAddressRefusesAndDoesNotChurn() {
         Peer().use { peer ->
             val sender = PeerSender("peer", "127.0.0.1:${peer.port}", "me")

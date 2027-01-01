@@ -134,11 +134,11 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
      */
     fun reconnectUnlessConnectedTo(remote: InetAddress) {
         if (remote == unusable) return
-        val socket = connection ?: return
-        if (socket.inetAddress != remote) {
-            direct = remote
-            retire(socket, "peer moved to $remote")
-        }
+        val socket = connection
+        if (socket != null && socket.inetAddress == remote) return
+        // Remembered even while no connection is live: the next attempt then skips the stale name.
+        direct = remote
+        if (socket != null) retire(socket, "peer moved to $remote")
     }
 
     fun stop() {
@@ -226,8 +226,16 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
         return open(InetSocketAddress(host, port))
     }
 
-    private fun open(address: InetSocketAddress): Pair<Socket, InetSocketAddress> =
-        Socket().apply { connect(address, CONNECT_TIMEOUT_MILLIS) } to address
+    private fun open(address: InetSocketAddress): Pair<Socket, InetSocketAddress> {
+        val socket = Socket()
+        try {
+            socket.connect(address, CONNECT_TIMEOUT_MILLIS)
+        } catch (e: IOException) {
+            socket.close()
+            throw IOException("${address.address.hostAddress}: ${e.message}", e)
+        }
+        return socket to address
+    }
 }
 
 /** Runs one node lifetime. Returns only by throwing; the caller restarts it. */
