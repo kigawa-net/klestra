@@ -5,6 +5,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -105,6 +106,14 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
     @Volatile
     private var ended: String? = null
 
+    /** Address a replaced peer writes from; it is tried before the name, whose resolution lags behind. */
+    @Volatile
+    private var direct: InetAddress? = null
+
+    /** Address that refused a direct connection, e.g. because the network translates the peer's address. */
+    @Volatile
+    private var unusable: InetAddress? = null
+
     init {
         val parsed = parseEndpoint(endpoint)
         host = parsed.first
@@ -118,10 +127,18 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
         queue.offer(json.encodeToString(Envelope(nodeId, message)))
     }
 
-    /** Reconnects unless the live connection reaches [remote], the address the peer writes from now. */
+    /**
+     * Reconnects unless the live connection reaches [remote], the address the peer writes from now.
+     * After a pod replacement the name keeps resolving to the old address for a while (the JVM
+     * caches successful lookups for thirty seconds), so [remote] is tried first.
+     */
     fun reconnectUnlessConnectedTo(remote: InetAddress) {
+        if (remote == unusable) return
         val socket = connection ?: return
-        if (socket.inetAddress != remote) retire(socket, "peer moved to $remote")
+        if (socket.inetAddress != remote) {
+            direct = remote
+            retire(socket, "peer moved to $remote")
+        }
     }
 
     fun stop() {
@@ -161,12 +178,13 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
 
     /** Serves one connection until it ends or the sender is stopped. */
     private fun serve() {
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MILLIS)
+        // A failed attempt reports its own cause and keeps the retry delay instead of the last end's.
+        ended = null
+        val (socket, address) = connect()
+        socket.use {
             socket.tcpNoDelay = true
             socket.useFastKeepAlive()
-            log("peer $peerId ($host:$port) connected")
-            ended = null
+            log("peer $peerId ($address) connected")
             connection = socket
             thread(isDaemon = true, name = "klestra-watch-$peerId") {
                 try {
@@ -192,6 +210,24 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
             ended?.let { throw SocketException(it) }
         }
     }
+
+    /** Connects to the peer's last known address first, then to its name; each attempt uses a fresh socket. */
+    private fun connect(): Pair<Socket, InetSocketAddress> {
+        val known = direct
+        if (known != null) {
+            try {
+                return open(InetSocketAddress(known, port))
+            } catch (e: IOException) {
+                unusable = known
+                direct = null
+                log("peer $peerId ($known) refused a direct connection; using $host instead")
+            }
+        }
+        return open(InetSocketAddress(host, port))
+    }
+
+    private fun open(address: InetSocketAddress): Pair<Socket, InetSocketAddress> =
+        Socket().apply { connect(address, CONNECT_TIMEOUT_MILLIS) } to address
 }
 
 /** Runs one node lifetime. Returns only by throwing; the caller restarts it. */
