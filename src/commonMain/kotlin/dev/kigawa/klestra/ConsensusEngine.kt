@@ -92,6 +92,8 @@ class ConsensusEngine(
     /** Term this node is pre-voting for (currentTerm + 1) and the voters that would elect it there. */
     private var preVoteTerm: Long = 0
     private val preVotes = mutableSetOf<String>()
+    /** Milliseconds since the last accepted leader RPC; [Long.MAX_VALUE] while no leader is known. */
+    private var sinceLeaderContact: Long = Long.MAX_VALUE
 
     fun tick(elapsedMillis: Long): List<OutboundMessage> {
         require(elapsedMillis >= 0)
@@ -104,6 +106,7 @@ class ConsensusEngine(
             heartbeatRemaining = policy.heartbeatIntervalMillis
             return broadcastAppend()
         }
+        advanceLeaderContactAge(elapsedMillis)
         if (elapsedMillis < electionRemaining) {
             electionRemaining -= elapsedMillis
             return emptyList()
@@ -148,6 +151,7 @@ class ConsensusEngine(
      */
     private fun startPreVote(): List<OutboundMessage> {
         leaderId = null
+        sinceLeaderContact = Long.MAX_VALUE
         preVoteTerm = currentTerm + 1
         preVotes.clear()
         preVotes += nodeId
@@ -161,6 +165,7 @@ class ConsensusEngine(
         mode = AgentMode.CANDIDATE
         currentTerm++
         leaderId = null
+        sinceLeaderContact = Long.MAX_VALUE
         votedFor = nodeId
         votes.clear()
         votes += nodeId
@@ -183,8 +188,13 @@ class ConsensusEngine(
     }
 
     private fun onPreVoteRequest(from: String, request: ConsensusMessage.PreVote): List<OutboundMessage> {
-        // Grant only while this node itself would elect someone: no live leader and a fresh enough log.
-        val grant = nodeId in voters && request.term >= currentTerm + 1 && leaderId == null &&
+        // Grant only while this node itself would elect someone: no leader heard for at least the
+        // minimum election timeout and a fresh enough log. Judging the leader by the heartbeat age
+        // rather than by leaderId alone lets a leaderless cluster elect after one timeout instead of
+        // two, while voters that still hear a healthy leader keep rejecting probes.
+        val leaderAlive = mode == AgentMode.LEADER ||
+            (leaderId != null && sinceLeaderContact < policy.minTimeoutMillis)
+        val grant = nodeId in voters && request.term >= currentTerm + 1 && !leaderAlive &&
             isUpToDate(request.lastLogIndex, request.lastLogTerm)
         return listOf(OutboundMessage(from, ConsensusMessage.PreVoteResponse(currentTerm, grant)))
     }
@@ -206,6 +216,7 @@ class ConsensusEngine(
     private fun becomeLeader(): List<OutboundMessage> {
         mode = AgentMode.LEADER
         leaderId = nodeId
+        sinceLeaderContact = Long.MAX_VALUE
         preVotes.clear()
         preVoteTerm = 0
         peers.forEach {
@@ -226,6 +237,7 @@ class ConsensusEngine(
         if (request.term < currentTerm) return respond(false)
         stepDown(currentTerm)
         leaderId = from
+        sinceLeaderContact = 0
         resetElection()
         if (request.prevLogIndex < 0 || request.leaderCommit < 0 ||
             request.entries.any { it.term !in 1..currentTerm }) {
@@ -289,6 +301,7 @@ class ConsensusEngine(
         if (request.term < currentTerm) return respond(false, lastLogIndex)
         stepDown(currentTerm)
         leaderId = from
+        sinceLeaderContact = 0
         resetElection()
         if (request.lastIncludedIndex <= 0 || request.lastIncludedTerm !in 1..currentTerm) {
             return respond(false, lastLogIndex)
@@ -353,6 +366,7 @@ class ConsensusEngine(
         }
         mode = if (nodeId in voters) AgentMode.FOLLOWER else AgentMode.OBSERVER
         leaderId = null
+        sinceLeaderContact = Long.MAX_VALUE
         votes.clear()
         preVotes.clear()
         preVoteTerm = 0
@@ -367,6 +381,12 @@ class ConsensusEngine(
 
     private fun resetElection() {
         electionRemaining = policy.nextTimeoutMillis(random)
+    }
+
+    private fun advanceLeaderContactAge(elapsedMillis: Long) {
+        if (sinceLeaderContact == Long.MAX_VALUE) return
+        sinceLeaderContact = if (elapsedMillis > Long.MAX_VALUE - sinceLeaderContact) Long.MAX_VALUE
+        else sinceLeaderContact + elapsedMillis
     }
 
     /** Term of the log entry at [index]; 0 for the empty log before any snapshot. */

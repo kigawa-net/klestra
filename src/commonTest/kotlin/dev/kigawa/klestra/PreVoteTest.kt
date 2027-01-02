@@ -3,6 +3,7 @@ package dev.kigawa.klestra
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -65,6 +66,33 @@ class PreVoteTest {
         assertFalse(preVote("b", 2, 2, 0)) // log term behind
         assertTrue(preVote("b", 2, 2, 1)) // up to date for the next term
         assertTrue(preVote("b", 3, 2, 1)) // any later term is fine too
+    }
+
+    @Test
+    fun aVoterWithoutALeaderHeartbeatForTheMinimumTimeoutGrantsAPreVote() {
+        val cluster = TestCluster()
+        cluster.elect("a")
+        val state = cluster.nodes.getValue("b").persistentState()
+        val policy = ElectionPolicy.Automatic(300, 1000, 100)
+        // The constructor and heartbeat handling draw a few timeouts; keep them all above the minimum.
+        val seed = (1..10_000).first { seed ->
+            val random = Random(seed)
+            (1..3).all { policy.nextTimeoutMillis(random) > 300 }
+        }
+        val b = ConsensusEngine(
+            KlestraConfig(ObjectMeta("test"), KlestraSpec("b", cluster.members, policy)),
+            Random(seed),
+            state,
+        )
+        cluster.nodes["b"] = b
+        cluster.heartbeat("a") // b hears from the healthy leader, resetting its contact age
+        val request = ConsensusMessage.PreVote(2, cluster.nodes.getValue("a").lastLogIndex, 1L)
+        fun grant() = assertIs<ConsensusMessage.PreVoteResponse>(b.receive("c", request).single().message).granted
+        assertFalse(grant()) // a fresh heartbeat keeps the leader protected
+        assertTrue(b.tick(299).isEmpty())
+        assertFalse(grant()) // still inside the minimum election timeout
+        assertTrue(b.tick(1).isEmpty()) // this node's own randomized timeout has not expired yet
+        assertTrue(grant()) // no heartbeat for the minimum timeout: willing to pre-vote
     }
 
     @Test
