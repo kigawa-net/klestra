@@ -174,6 +174,8 @@ check(engine.committedCommands == listOf("put greeting=hello"))
   `klestra_committed_commands`、`klestra_peer_connected{peer}` の gauge です。
   `k8s/klestra-podmonitor.yaml` と `k8s/klestra-alerts.yaml` が Prometheus（`release: prometheus-helm`）に
   スクレイプと、リーダー不在・複数リーダー・任期の多発のアラートを登録します。
+  `k8s/klestra-sts.yaml` は `topologySpreadConstraints` で 3 Pod を別ノードに分散し、
+  `k8s/klestra-pdb.yaml` がドレインなどの自主的な停止を同時 1 Pod（`minAvailable: 2`）に制限します。
   readiness は、フォロワー／Observer では
   リーダーのハートビートを最近（5 秒以内に）受けていること、リーダーでは投票者の過半数から最近応答があることです。
   リーダー不在や分断されたノードは Pod の NotReady として見えるようになります（4 ノード以上の投票者構成では、
