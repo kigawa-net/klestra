@@ -105,6 +105,9 @@ internal class PeerSender(private val peerId: String, endpoint: String, private 
     @Volatile
     private var connection: Socket? = null
 
+    /** Whether the outbound connection to this peer is live, reported by /metrics. */
+    val connected: Boolean get() = connection != null
+
     /** Why the live connection was closed on this side; such an end reconnects without the retry delay. */
     @Volatile
     private var ended: String? = null
@@ -371,9 +374,27 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { it.write(body) }
             }
+            http.createContext("/metrics") { exchange ->
+                val text = synchronized(engine) {
+                    NodeMetrics(
+                        ready = health.ready(engine.mode, System.nanoTime()),
+                        leader = engine.mode == AgentMode.LEADER,
+                        term = engine.currentTerm,
+                        commitIndex = engine.commitIndex,
+                        snapshotIndex = engine.snapshotIndex,
+                        logEntries = engine.lastLogIndex - engine.snapshotIndex,
+                        committedCommands = engine.committedCommands.size,
+                        peerConnected = senders.mapValues { it.value.connected },
+                    ).render()
+                }
+                val body = text.toByteArray()
+                exchange.responseHeaders.add("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
             http.start()
         }
-        log("health on 0.0.0.0:$healthPort (/readyz, /healthz)")
+        log("health on 0.0.0.0:$healthPort (/readyz, /healthz, /metrics)")
         synchronized(engine) { logStateChange() }
         thread(name = "klestra-accept", isDaemon = true) {
             try {
