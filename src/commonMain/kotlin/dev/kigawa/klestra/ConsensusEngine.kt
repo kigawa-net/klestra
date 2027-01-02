@@ -89,6 +89,9 @@ class ConsensusEngine(
     private val matchIndex = mutableMapOf<String, Int>()
     private var sequence: Long = 0
     private val pending = mutableMapOf<String, InFlight>()
+    /** Term this node is pre-voting for (currentTerm + 1) and the voters that would elect it there. */
+    private var preVoteTerm: Long = 0
+    private val preVotes = mutableSetOf<String>()
 
     fun tick(elapsedMillis: Long): List<OutboundMessage> {
         require(elapsedMillis >= 0)
@@ -105,7 +108,7 @@ class ConsensusEngine(
             electionRemaining -= elapsedMillis
             return emptyList()
         }
-        return startElection()
+        return startPreVote()
     }
 
     /** Append locally; delivery of returned RPCs is needed to reach a quorum. */
@@ -117,19 +120,41 @@ class ConsensusEngine(
     }
 
     fun receive(from: String, message: ConsensusMessage): List<OutboundMessage> {
-        if (from !in peers || message.term <= 0) return emptyList()
+        // A node still at term 0 legitimately answers a pre-vote; every other message carries a term.
+        if (from !in peers || (message.term <= 0 && message !is ConsensusMessage.PreVoteResponse)) return emptyList()
         // An observer cannot originate elections or leader RPCs.
         if (from !in voters && (message is ConsensusMessage.RequestVote ||
+                message is ConsensusMessage.PreVote ||
                 message is ConsensusMessage.AppendEntries ||
                 message is ConsensusMessage.InstallSnapshot)) return emptyList()
-        if (message.term > currentTerm) stepDown(message.term)
+        // A pre-vote names the sender's prospective term; adopting it would make the probe disruptive.
+        if (message !is ConsensusMessage.PreVote && message.term > currentTerm) stepDown(message.term)
         return when (message) {
             is ConsensusMessage.RequestVote -> onVoteRequest(from, message)
             is ConsensusMessage.VoteResponse -> onVoteResponse(from, message)
+            is ConsensusMessage.PreVote -> onPreVoteRequest(from, message)
+            is ConsensusMessage.PreVoteResponse -> onPreVoteResponse(from, message)
             is ConsensusMessage.AppendEntries -> onAppend(from, message)
             is ConsensusMessage.AppendResponse -> onAppendResponse(from, message)
             is ConsensusMessage.InstallSnapshot -> onSnapshot(from, message)
         }
+    }
+
+    /**
+     * First election phase: asks the voters whether they would elect this node in the next term.
+     * Neither this node's term nor anyone else's changes, so a node that merely timed out (a new pod,
+     * a starved follower) cannot depose a healthy leader; the real election starts only once a
+     * quorum answered that it would grant a vote.
+     */
+    private fun startPreVote(): List<OutboundMessage> {
+        leaderId = null
+        preVoteTerm = currentTerm + 1
+        preVotes.clear()
+        preVotes += nodeId
+        resetElection()
+        if (preVotes.size >= quorumSize) return startElection()
+        val request = ConsensusMessage.PreVote(preVoteTerm, lastLogIndex, termAt(lastLogIndex))
+        return (voters - nodeId).map { OutboundMessage(it, request) }
     }
 
     private fun startElection(): List<OutboundMessage> {
@@ -139,6 +164,8 @@ class ConsensusEngine(
         votedFor = nodeId
         votes.clear()
         votes += nodeId
+        preVotes.clear()
+        preVoteTerm = 0
         resetElection()
         if (votes.size >= quorumSize) return becomeLeader()
         val request = ConsensusMessage.RequestVote(currentTerm, lastLogIndex, termAt(lastLogIndex))
@@ -146,16 +173,27 @@ class ConsensusEngine(
     }
 
     private fun onVoteRequest(from: String, request: ConsensusMessage.RequestVote): List<OutboundMessage> {
-        val lastTerm = termAt(lastLogIndex)
-        val upToDate = request.lastLogTerm > lastTerm ||
-            (request.lastLogTerm == lastTerm && request.lastLogIndex >= lastLogIndex)
         val grant = nodeId in voters && request.term == currentTerm &&
-            (votedFor == null || votedFor == from) && upToDate
+            (votedFor == null || votedFor == from) && isUpToDate(request.lastLogIndex, request.lastLogTerm)
         if (grant) {
             votedFor = from
             resetElection()
         }
         return listOf(OutboundMessage(from, ConsensusMessage.VoteResponse(currentTerm, grant)))
+    }
+
+    private fun onPreVoteRequest(from: String, request: ConsensusMessage.PreVote): List<OutboundMessage> {
+        // Grant only while this node itself would elect someone: no live leader and a fresh enough log.
+        val grant = nodeId in voters && request.term >= currentTerm + 1 && leaderId == null &&
+            isUpToDate(request.lastLogIndex, request.lastLogTerm)
+        return listOf(OutboundMessage(from, ConsensusMessage.PreVoteResponse(currentTerm, grant)))
+    }
+
+    private fun onPreVoteResponse(from: String, response: ConsensusMessage.PreVoteResponse): List<OutboundMessage> {
+        if (mode == AgentMode.LEADER || !response.granted || from !in voters ||
+            preVoteTerm != currentTerm + 1) return emptyList()
+        preVotes += from
+        return if (preVotes.size >= quorumSize) startElection() else emptyList()
     }
 
     private fun onVoteResponse(from: String, response: ConsensusMessage.VoteResponse): List<OutboundMessage> {
@@ -168,6 +206,8 @@ class ConsensusEngine(
     private fun becomeLeader(): List<OutboundMessage> {
         mode = AgentMode.LEADER
         leaderId = nodeId
+        preVotes.clear()
+        preVoteTerm = 0
         peers.forEach {
             nextIndex[it] = lastLogIndex + 1
             matchIndex[it] = 0
@@ -314,8 +354,15 @@ class ConsensusEngine(
         mode = if (nodeId in voters) AgentMode.FOLLOWER else AgentMode.OBSERVER
         leaderId = null
         votes.clear()
+        preVotes.clear()
+        preVoteTerm = 0
         pending.clear()
         resetElection()
+    }
+
+    private fun isUpToDate(index: Int, term: Long): Boolean {
+        val lastTerm = termAt(lastLogIndex)
+        return term > lastTerm || (term == lastTerm && index >= lastLogIndex)
     }
 
     private fun resetElection() {

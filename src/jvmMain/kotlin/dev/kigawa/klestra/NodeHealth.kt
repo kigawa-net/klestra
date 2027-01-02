@@ -31,7 +31,9 @@ internal class NodeHealth(
             is ConsensusMessage.AppendResponse, is ConsensusMessage.VoteResponse -> {
                 if (mode == AgentMode.LEADER && message.term == currentTerm) answeredAt[from] = now
             }
-            is ConsensusMessage.RequestVote -> Unit
+            is ConsensusMessage.RequestVote,
+            is ConsensusMessage.PreVote,
+            is ConsensusMessage.PreVoteResponse -> Unit
         }
     }
 

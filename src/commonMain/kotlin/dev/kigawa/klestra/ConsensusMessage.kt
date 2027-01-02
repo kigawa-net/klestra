@@ -23,6 +23,23 @@ sealed class ConsensusMessage {
     @SerialName("VoteResponse")
     data class VoteResponse(override val term: Long, val granted: Boolean) : ConsensusMessage()
 
+    /**
+     * Asks whether the receiver would grant a vote in [term] (the sender's next term) without
+     * changing anyone's term, log or vote. A voter grants it only while it has no live leader.
+     */
+    @Serializable
+    @SerialName("PreVote")
+    data class PreVote(
+        override val term: Long,
+        val lastLogIndex: Int,
+        val lastLogTerm: Long,
+    ) : ConsensusMessage()
+
+    /** Carries the receiver's unchanged current term; it never steps down for a pre-vote. */
+    @Serializable
+    @SerialName("PreVoteResponse")
+    data class PreVoteResponse(override val term: Long, val granted: Boolean) : ConsensusMessage()
+
     @Serializable
     @SerialName("AppendEntries")
     data class AppendEntries(
