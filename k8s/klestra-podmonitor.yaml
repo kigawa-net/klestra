@@ -1,0 +1,19 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: klestra
+  namespace: klestra
+  labels:
+    release: prometheus-helm # kube-prometheus-stack の podMonitorSelector
+spec:
+  namespaceSelector:
+    matchNames:
+      - klestra
+  selector:
+    matchLabels:
+      app: klestra
+  podMetricsEndpoints:
+    - port: health
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 5s

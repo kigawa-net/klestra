@@ -41,9 +41,11 @@ src/commonTest/kotlin/dev/kigawa/klestra/
 src/jvmMain/kotlin/dev/kigawa/klestra/
   K8sMain.kt             Kubernetes 向けエントリポイント（状態をディスクに保存、ピアとの TCP 接続）
   NodeHealth.kt          readiness の判定（リーダーとの疎通・過半数の応答）
+  NodeMetrics.kt         /metrics の Prometheus テキスト出力
   Main.kt                3 ノードの実行例
 src/jvmTest/kotlin/dev/kigawa/klestra/
   NodeHealthTest.kt      readiness のテスト
+  NodeMetricsTest.kt     /metrics 出力のテスト
   PeerSenderTest.kt     ピア接続の切断検知と再接続のテスト
 ```
 
@@ -166,7 +168,12 @@ check(engine.committedCommands == listOf("put greeting=hello"))
   （`JAVA_TOOL_OPTIONS` で DNS キャッシュを 5 秒に短縮）。
   RPC は信頼されたメンバーから届く前提で、エンジンはスレッドセーフではありません。
 - 分断された旧リーダーは新しい任期を知るまでリーダー状態に留まりますが、過半数なしでは新しいログをコミットできません。
-- `K8sMain` は `:8081` で `/readyz` と `/healthz` を返します。readiness は、フォロワー／Observer では
+- `K8sMain` は `:8081` で `/readyz`、`/healthz`、`/metrics` を返します。`/metrics` は `klestra_ready`、
+  `klestra_leader`、`klestra_term`、`klestra_commit_index`、`klestra_snapshot_index`、`klestra_log_entries`、
+  `klestra_committed_commands`、`klestra_peer_connected{peer}` の gauge です。
+  `k8s/klestra-podmonitor.yaml` と `k8s/klestra-alerts.yaml` が Prometheus（`release: prometheus-helm`）に
+  スクレイプと、リーダー不在・複数リーダー・任期の多発のアラートを登録します。
+  readiness は、フォロワー／Observer では
   リーダーのハートビートを最近（5 秒以内に）受けていること、リーダーでは投票者の過半数から最近応答があることです。
   リーダー不在や分断されたノードは Pod の NotReady として見えるようになります（4 ノード以上の投票者構成では、
   過半数を失ったリーダーに繋がるフォロワーはローカルには判別できません）。
