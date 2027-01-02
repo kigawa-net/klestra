@@ -32,16 +32,18 @@ src/commonMain/kotlin/dev/kigawa/klestra/
   ConsensusMessage.kt    JSON 化可能な Raft RPC とログ
   PersistentState.kt     永続化する状態（任期・投票・ログ・コミット位置・スナップショット）
   ConsensusEngine.kt     選挙・ハートビート・複製・コミット・ログ圧縮
-src/jvmMain/kotlin/dev/kigawa/klestra/
-  K8sMain.kt             Kubernetes 向けエントリポイント（状態をディスクに保存、ピアとの TCP 接続）
-  Main.kt                3 ノードの実行例
 src/commonTest/kotlin/dev/kigawa/klestra/
   ConsensusEngineTest.kt 選挙、分断、ログ修復、設定、永続化のテスト
   LogCompactionTest.kt   ログ圧縮とスナップショットによる修復のテスト
   RaftSafetyTest.kt     ランダム化した障害注入による安全性のテスト
-src/jvmTest/kotlin/dev/kigawa/klestra/
-  PeerSenderTest.kt     ピア接続の切断検知と再接続のテスト
   TestCluster.kt         テスト用のメモリ内トランスポート
+src/jvmMain/kotlin/dev/kigawa/klestra/
+  K8sMain.kt             Kubernetes 向けエントリポイント（状態をディスクに保存、ピアとの TCP 接続）
+  NodeHealth.kt          readiness の判定（リーダーとの疎通・過半数の応答）
+  Main.kt                3 ノードの実行例
+src/jvmTest/kotlin/dev/kigawa/klestra/
+  NodeHealthTest.kt      readiness のテスト
+  PeerSenderTest.kt     ピア接続の切断検知と再接続のテスト
 ```
 
 ## 設定データ
@@ -156,6 +158,10 @@ check(engine.committedCommands == listOf("put greeting=hello"))
   （`JAVA_TOOL_OPTIONS` で DNS キャッシュを 5 秒に短縮）。
   RPC は信頼されたメンバーから届く前提で、エンジンはスレッドセーフではありません。
 - 分断された旧リーダーは新しい任期を知るまでリーダー状態に留まりますが、過半数なしでは新しいログをコミットできません。
+- `K8sMain` は `:8081` で `/readyz` と `/healthz` を返します。readiness は、フォロワー／Observer では
+  リーダーのハートビートを最近（5 秒以内に）受けていること、リーダーでは投票者の過半数から最近応答があることです。
+  リーダー不在や分断されたノードは Pod の NotReady として見えるようになります（4 ノード以上の投票者構成では、
+  過半数を失ったリーダーに繋がるフォロワーはローカルには判別できません）。
 - 線形化可能な読み取りや、クライアント要求の重複排除は提供しません。
 
 テストでは自動選挙、単一投票者、重複投票、選挙再試行、ログ鮮度、ハートビート、

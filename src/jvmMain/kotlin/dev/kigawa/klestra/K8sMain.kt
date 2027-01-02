@@ -1,5 +1,6 @@
 package dev.kigawa.klestra
 
+import com.sun.net.httpserver.HttpServer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -20,7 +21,9 @@ import jdk.net.ExtendedSocketOptions
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 
-private const val LISTEN_PORT = 8080
+// Overridable for local runs; the StatefulSet uses the defaults.
+private val listenPort = System.getenv("KLESTRA_LISTEN_PORT")?.toIntOrNull() ?: 8080
+private val healthPort = System.getenv("KLESTRA_HEALTH_PORT")?.toIntOrNull() ?: 8081
 private const val TICK_INTERVAL_MILLIS = 10L
 private const val RETRY_DELAY_MILLIS = 1_000L
 private const val RECONNECT_DELAY_MILLIS = 100L
@@ -65,11 +68,11 @@ private data class ElectionState(val mode: AgentMode, val term: Long, val leader
 
 private fun log(text: String) = System.err.println("[klestra] $text")
 
-/** Accepts "host:port", "tcp://host:port" or "host" (port defaults to [LISTEN_PORT]). */
+/** Accepts "host:port", "tcp://host:port" or "host" (port defaults to [listenPort]). */
 private fun parseEndpoint(endpoint: String): Pair<String, Int> {
     val value = endpoint.substringAfter("://").substringBefore('/')
     val index = value.lastIndexOf(':')
-    if (index < 0) return value to LISTEN_PORT
+    if (index < 0) return value to listenPort
     return value.substring(0, index) to value.substring(index + 1).toInt()
 }
 
@@ -251,6 +254,11 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
         "commitIndex=${initialState.commitIndex} snapshotIndex=${initialState.snapshotIndex}")
 
     val engine = ConsensusEngine(config, initialState = initialState)
+    val health = NodeHealth(
+        nodeId,
+        voters = config.spec.members.filter { it.voting }.map { it.id }.toSet(),
+        quorumSize = engine.quorumSize,
+    )
     val senders = config.spec.members.filter { it.id != nodeId }
         .associate { it.id to PeerSender(it.id, it.endpoint, nodeId) }
     val server = ServerSocket()
@@ -328,6 +336,7 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
             val out = try {
                 synchronized(engine) {
                     engine.receive(envelope.from, envelope.message).also {
+                        health.record(envelope.from, envelope.message, engine.mode, engine.currentTerm, System.nanoTime())
                         logStateChange()
                         logCompaction()
                         persistIfChanged()
@@ -342,10 +351,29 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
         }
     }
 
+    var healthServer: HttpServer? = null
     try {
         server.reuseAddress = true
-        server.bind(InetSocketAddress(LISTEN_PORT)) // wildcard address (InetAddress.ANY)
-        log("listening on 0.0.0.0:$LISTEN_PORT")
+        server.bind(InetSocketAddress(listenPort)) // wildcard address (InetAddress.ANY)
+        log("listening on 0.0.0.0:$listenPort")
+        healthServer = HttpServer.create(InetSocketAddress(healthPort), 0).also { http ->
+            http.createContext("/readyz") { exchange ->
+                // Local view of the cluster: a leader heartbeat or, as leader, a quorum of answers.
+                val ready = synchronized(engine) { health.ready(engine.mode, System.nanoTime()) }
+                val body = (if (ready) "ready\n" else "not ready\n").toByteArray()
+                exchange.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
+                exchange.sendResponseHeaders(if (ready) 200 else 503, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            http.createContext("/healthz") { exchange ->
+                val body = "ok\n".toByteArray()
+                exchange.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            http.start()
+        }
+        log("health on 0.0.0.0:$healthPort (/readyz, /healthz)")
         synchronized(engine) { logStateChange() }
         thread(name = "klestra-accept", isDaemon = true) {
             try {
@@ -381,6 +409,7 @@ private fun runNode(nodeId: String, configPath: String, dataDir: String) {
             dispatch(out)
         }
     } finally {
+        runCatching { healthServer?.stop(0) }
         senders.values.forEach { it.stop() }
         runCatching { server.close() }
     }
