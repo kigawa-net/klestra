@@ -28,6 +28,9 @@ spec:
             - name: raft
               containerPort: 8080
               protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
           env:
             - name: NODE_ID # klestra-0 / klestra-1 / klestra-2
               valueFrom:
@@ -40,17 +43,21 @@ spec:
             - name: JAVA_TOOL_OPTIONS
               # A short DNS cache: the JVM default of 30s keeps resolving a replaced peer to its old pod IP.
               value: "-XX:MaxRAMPercentage=75 -Dnetworkaddress.cache.ttl=5"
+          # Ready while in touch with a leader (followers) or a quorum answers (leader);
+          # a leaderless cluster shows up as pods not ready instead of looking healthy.
           readinessProbe:
-            tcpSocket:
-              port: raft
-            initialDelaySeconds: 10
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 3
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 3
           livenessProbe:
-            tcpSocket:
-              port: raft
-            initialDelaySeconds: 30
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 20
             periodSeconds: 10
             timeoutSeconds: 2
             failureThreshold: 3
