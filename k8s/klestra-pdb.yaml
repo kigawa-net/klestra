@@ -1,0 +1,13 @@
+# ノードのドレイン等で過半数を同時に失わないよう、自主的な停止を 1 Pod に制限する。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: klestra
+  namespace: klestra
+  labels:
+    app: klestra
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: klestra
