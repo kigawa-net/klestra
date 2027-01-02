@@ -51,7 +51,14 @@ internal class TestCluster(
         }
     }
 
-    fun elect(id: String) = deliver(id, nodes.getValue(id).tick(300))
+    /**
+     * Expires the other nodes' election timers first (their asking rounds are dropped, as after a
+     * lost leader) so that [id]'s pre-vote finds voters without a live leader.
+     */
+    fun elect(id: String) {
+        nodes.forEach { (other, node) -> if (other != id) node.tick(300) }
+        deliver(id, nodes.getValue(id).tick(300))
+    }
     fun propose(id: String, value: String) = deliver(id, nodes.getValue(id).propose(value))
     fun heartbeat(id: String) = deliver(id, nodes.getValue(id).tick(100))
 }

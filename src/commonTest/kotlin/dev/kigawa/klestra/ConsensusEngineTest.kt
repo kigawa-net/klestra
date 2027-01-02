@@ -77,13 +77,31 @@ class ConsensusEngineTest {
     fun duplicateVotesCannotCreateQuorumAndElectionRetries() {
         val cluster = TestCluster(listOf("a", "b", "c", "d", "e"))
         val candidate = cluster.nodes.getValue("a")
-        candidate.tick(300)
+        candidate.tick(300) // asks for pre-votes in term 1; nothing has changed yet
+        assertEquals(AgentMode.FOLLOWER, candidate.mode)
+        assertEquals(0L, candidate.currentTerm)
+        val preVote = ConsensusMessage.PreVoteResponse(0, true)
+        candidate.receive("b", preVote)
+        candidate.receive("b", preVote)
+        candidate.receive("unknown", preVote)
+        assertEquals(AgentMode.FOLLOWER, candidate.mode) // a duplicate pre-vote is not a quorum
+        assertTrue(candidate.receive("c", preVote).isNotEmpty()) // quorum: the real election starts
+        assertEquals(AgentMode.CANDIDATE, candidate.mode)
+        assertEquals(1L, candidate.currentTerm)
+
         val vote = ConsensusMessage.VoteResponse(1, true)
         candidate.receive("b", vote)
         candidate.receive("b", vote)
         candidate.receive("unknown", vote)
         assertEquals(AgentMode.CANDIDATE, candidate.mode)
+        // The timer expires again: pre-vote for term 2 first, then campaign in term 2.
         candidate.tick(300)
+        assertEquals(AgentMode.CANDIDATE, candidate.mode)
+        assertEquals(1L, candidate.currentTerm)
+        assertTrue(candidate.receive("b", ConsensusMessage.PreVoteResponse(0, true)).isEmpty())
+        assertEquals(1L, candidate.currentTerm)
+        assertTrue(candidate.receive("d", ConsensusMessage.PreVoteResponse(0, true)).isNotEmpty())
+        assertEquals(AgentMode.CANDIDATE, candidate.mode)
         assertEquals(2L, candidate.currentTerm)
         candidate.receive("c", vote) // old-term vote
         assertEquals(AgentMode.CANDIDATE, candidate.mode)
